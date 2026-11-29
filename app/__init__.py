@@ -14,7 +14,20 @@ from flask import (
 
 from . import storage
 from .alignment import build_segments, parse_pairs, pending_lines, validate_pairs
-from .sample_data import sample_payload
+from .sample_data import sample_payload, sample_terms
+from .termcheck import Term, check_segment
+
+
+def _segment_check(row, terms):
+    """对数据库中的段快照做专名译法核查（段文本按行拆开，行号用绝对行号）。"""
+    return check_segment(
+        row["l1_text"].split("\n"),
+        row["l2_text"].split("\n"),
+        json.loads(row["pairs_json"]),
+        row["l1_lo"],
+        row["l2_lo"],
+        terms,
+    )
 
 
 def create_app(db_path: str | None = None) -> Flask:
@@ -38,39 +51,54 @@ def create_app(db_path: str | None = None) -> Flask:
     def index():
         conn = db()
         try:
-            meta = storage.get_meta(conn)
-            n1, n2 = meta["n1"], meta["n2"]
-            lines1 = storage.split_subtitle_text(meta["l1_text"])
-            lines2 = storage.split_subtitle_text(meta["l2_text"])
-            seg_rows = storage.list_segments(conn)
+            with storage.read_snapshot(conn):
+                meta = storage.get_meta(conn)
+                n1, n2 = meta["n1"], meta["n2"]
+                lines1 = storage.split_subtitle_text(meta["l1_text"])
+                lines2 = storage.split_subtitle_text(meta["l2_text"])
+                seg_rows = storage.list_segments(conn)
+                terms = storage.list_terms(conn)
 
-            covered1 = [False] * (n1 + 1)
-            covered2 = [False] * (n2 + 1)
-            segments = []
-            for row in seg_rows:
-                seg = dict(row)
-                seg["pairs"] = json.loads(row["pairs_json"])
-                segments.append(seg)
-                for i in range(row["l1_lo"], row["l1_hi"] + 1):
-                    covered1[i] = True
-                for i in range(row["l2_lo"], row["l2_hi"] + 1):
-                    covered2[i] = True
-            pending1 = [i for i in range(1, n1 + 1) if not covered1[i]]
-            pending2 = [i for i in range(1, n2 + 1) if not covered2[i]]
-            confirmed_count = sum(1 for s in segments if s["confirmed"])
+                covered1 = [False] * (n1 + 1)
+                covered2 = [False] * (n2 + 1)
+                segments = []
+                for row in seg_rows:
+                    seg = dict(row)
+                    seg["pairs"] = json.loads(row["pairs_json"])
+                    check = _segment_check(row, terms)
+                    seg["check"] = check
+                    if seg["confirmed"]:
+                        seg["usable"] = check["passed"]
+                    else:
+                        seg["usable"] = False
+                    segments.append(seg)
+                    for i in range(row["l1_lo"], row["l1_hi"] + 1):
+                        covered1[i] = True
+                    for i in range(row["l2_lo"], row["l2_hi"] + 1):
+                        covered2[i] = True
+                pending1 = [i for i in range(1, n1 + 1) if not covered1[i]]
+                pending2 = [i for i in range(1, n2 + 1) if not covered2[i]]
+                confirmed_count = sum(1 for s in segments if s["confirmed"])
+                usable_count = sum(1 for s in segments if s["usable"])
+                blocked_count = sum(
+                    1 for s in segments if s["confirmed"] and not s["usable"]
+                )
 
-            return render_template(
-                "index.html",
-                meta=meta,
-                lines1=lines1,
-                lines2=lines2,
-                segments=segments,
-                pending1=pending1,
-                pending2=pending2,
-                confirmed_count=confirmed_count,
-                total_count=len(segments),
-                has_data=(n1 > 0 or n2 > 0),
-            )
+                return render_template(
+                    "index.html",
+                    meta=meta,
+                    lines1=lines1,
+                    lines2=lines2,
+                    segments=segments,
+                    pending1=pending1,
+                    pending2=pending2,
+                    terms=terms,
+                    confirmed_count=confirmed_count,
+                    usable_count=usable_count,
+                    blocked_count=blocked_count,
+                    total_count=len(segments),
+                    has_data=(n1 > 0 or n2 > 0),
+                )
         finally:
             conn.close()
 
@@ -186,18 +214,61 @@ def create_app(db_path: str | None = None) -> Flask:
         finally:
             conn.close()
 
+    @app.route("/terms", methods=["POST"])
+    def save_term():
+        """填写一对术语：左侧源词，右侧固定译名。已存在的源词更新译名。
+
+        只改词对，不触碰片段与确认状态，因此改词对无需重做人工确认。
+        """
+        source = request.form.get("source", "").strip()
+        target = request.form.get("target", "").strip()
+        if not source or not target:
+            flash("源词和固定译名都不能为空；如需删除词对请用词对旁的「清除」。", "error")
+            return redirect(url_for("index"))
+        conn = db()
+        try:
+            replaced = storage.upsert_term(conn, Term(source, target))
+            flash(
+                f"词对「{source} → {target}」已{'更新' if replaced else '添加'}，"
+                "已确认片段的确认状态保持不变。",
+                "info",
+            )
+            return redirect(url_for("index"))
+        finally:
+            conn.close()
+
+    @app.route("/terms/delete", methods=["POST"])
+    def delete_term():
+        """清除一对词对；片段与确认状态不变，导出照常进行。"""
+        source = request.form.get("source", "").strip()
+        if not source:
+            flash("缺少要清除的源词。", "error")
+            return redirect(url_for("index"))
+        conn = db()
+        try:
+            storage.delete_term(conn, source)
+            flash(f"词对「{source}」已清除，确认状态与导出不受影响。", "info")
+            return redirect(url_for("index"))
+        finally:
+            conn.close()
+
     @app.route("/export.csv")
     def export_csv():
         conn = db()
         try:
-            rows = storage.confirmed_segments(conn)
+            with storage.read_snapshot(conn):
+                rows = storage.confirmed_segments(conn)
+                terms = storage.list_terms(conn)
+                # 只导出「已确认且通过专名译法核查」的片段。
+                usable = [row for row in rows if _segment_check(row, terms)["passed"]]
+                skipped = len(rows) - len(usable)
             buf = io.StringIO()
             buf.write("﻿")  # UTF-8 BOM，方便 Excel 直接打开
             writer = csv.writer(buf)
             writer.writerow(
                 ["段号", "左侧行号范围", "右侧行号范围", "左侧文本", "右侧文本", "确认时间"]
             )
-            for row in rows:
+            for row in usable:
                 writer.writerow(
                     [
                         row["seg_no"],
@@ -212,6 +283,8 @@ def create_app(db_path: str | None = None) -> Flask:
             resp.headers["Content-Disposition"] = (
                 "attachment; filename=confirmed_segments.csv"
             )
+            resp.headers["X-Exported-Count"] = str(len(usable))
+            resp.headers["X-Skipped-Failed-Check"] = str(skipped)
             return resp
         finally:
             conn.close()
@@ -231,7 +304,14 @@ def create_app(db_path: str | None = None) -> Flask:
             storage.replace_pairs(conn, pairs, payload["pairs_text"])
             segments = build_segments(pairs, lines1, lines2)
             storage.save_segments(conn, segments)
-            flash("样例已载入，可直接体验分段、确认、改对应重审与 CSV 下载。", "info")
+            storage.replace_terms(
+                conn, [Term(source, target) for source, target in sample_terms()]
+            )
+            flash(
+                "样例已载入（含专名译法词对）。可体验分段、确认、多处源词共用译文行、"
+                "核查失败报告与 CSV 下载。",
+                "info",
+            )
             return redirect(url_for("index"))
         finally:
             conn.close()

@@ -5,14 +5,20 @@
 - meta    ：单文档工作区的两侧字幕行数与当前对应关系原文
 - pairs   ：当前生效的对应关系（整表替换）
 - segments：最近一次有效计算出的段、指纹与确认状态、确认时文本快照
+- terms   ：专名译法词对（源词 → 固定译名），改词对不影响确认状态
+
+读操作可用 ``read_snapshot`` 包在同一只读事务里，确保页面渲染或 CSV 导出
+使用的是同一时点的词对、片段和确认状态。
 """
 from __future__ import annotations
 
 import json
 import sqlite3
-from typing import List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Iterator, List, Optional, Sequence
 
 from .alignment import Pair
+from .termcheck import Term
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -47,23 +53,43 @@ CREATE TABLE IF NOT EXISTS segments (
     confirmed INTEGER NOT NULL DEFAULT 0,
     confirmed_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS terms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    target TEXT NOT NULL,
+    UNIQUE (source)
+);
 """
 
 
 def get_db(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
 def init_db(path: str) -> None:
     conn = get_db(path)
     try:
+        # WAL 让读写并发更稳，并让只读事务获得一致的快照。
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
         conn.close()
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """在一个只读事务中读取，保证本次读取使用同一时点的数据。"""
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
 
 
 def get_meta(conn: sqlite3.Connection) -> sqlite3.Row:
@@ -139,9 +165,56 @@ def confirmed_segments(conn: sqlite3.Connection) -> List[sqlite3.Row]:
     ).fetchall()
 
 
+def list_terms(conn: sqlite3.Connection) -> List[Term]:
+    rows = conn.execute("SELECT source, target FROM terms ORDER BY source").fetchall()
+    return [Term(row["source"], row["target"]) for row in rows]
+
+
+def replace_terms(conn: sqlite3.Connection, terms: Sequence[Term]) -> None:
+    """整表替换词对；只动 terms 表，不触碰片段与确认状态。"""
+    conn.execute("DELETE FROM terms")
+    conn.executemany(
+        "INSERT INTO terms (source, target) VALUES (?, ?)",
+        [(term.source, term.target) for term in terms],
+    )
+    conn.commit()
+
+
+def upsert_term(conn: sqlite3.Connection, term: Term) -> bool:
+    """在单个写事务里新增 / 更新一个词对，返回是否为更新已有源词。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        replaced = conn.execute(
+            "SELECT 1 FROM terms WHERE source = ?", (term.source,)
+        ).fetchone() is not None
+        conn.execute("DELETE FROM terms WHERE source = ?", (term.source,))
+        conn.execute(
+            "INSERT INTO terms (source, target) VALUES (?, ?)",
+            (term.source, term.target),
+        )
+        conn.commit()
+        return replaced
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def delete_term(conn: sqlite3.Connection, source: str) -> bool:
+    """在单个写事务里清除一个源词的词对，返回是否确实删除了记录。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cursor = conn.execute("DELETE FROM terms WHERE source = ?", (source,))
+        conn.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def reset_all(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM pairs")
     conn.execute("DELETE FROM segments")
+    conn.execute("DELETE FROM terms")
     conn.execute(
         "UPDATE meta SET l1_text = '', l2_text = '', n1 = 0, n2 = 0, "
         "pairs_text = '', updated_at = datetime('now') WHERE id = 1"

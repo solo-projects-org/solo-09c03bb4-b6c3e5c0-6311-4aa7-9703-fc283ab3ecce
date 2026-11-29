@@ -31,6 +31,8 @@
     .tag.pending { background:#fff1c2; color:var(--amber); border:1px solid #d4a72c66; }
     .tag.done { background:#dafbe1; color:var(--green); border:1px solid #2da44e55; }
     .tag.todo { background:#eaeef2; color:#57606a; border:1px solid var(--bd); }
+    .tag.fail { background:#ffebe9; color:var(--red); border:1px solid #ff818266; }
+    .tag.ok { background:#dafbe1; color:var(--green); border:1px solid #2da44e55; }
     .flash { border-radius:6px; padding:9px 14px; margin-bottom:10px; border:1px solid; }
     .flash.error { background:#ffebe9; border-color:#ff818266; color:var(--red); }
     .flash.info { background:#ddf4ff; border-color:#54aeff66; color:#0a3069; }
@@ -47,6 +49,15 @@
     .pending-list code { background:var(--bg); border:1px solid var(--bd); border-radius:4px; padding:1px 6px; margin:2px; display:inline-block; }
     form.inline { display:inline; }
     .hint { font-size:12px; color:#57606a; margin-top:6px; }
+    .issue { margin-top:8px; border:1px solid #ff818266; background:#fff5f5; border-radius:6px; padding:9px 12px; font-size:13px; }
+    .issue h4 { margin:0 0 6px; color:var(--red); font-size:13px; }
+    .issue ul { margin:4px 0; padding-left:20px; }
+    .issue .counts { font-weight:700; color:var(--red); }
+    .vue-demo { border:1px dashed #d4a72c; background:#fffbe6; border-radius:6px; padding:8px 12px; font-size:12px; }
+    .term-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px; max-width:640px; margin-bottom:8px; }
+    .term-list { margin-top:10px; }
+    .term-list table { max-width:760px; }
+    .term-list td.term-arrow { width:40px; text-align:center; color:#57606a; }
   </style>
 </head>
 <body>
@@ -145,12 +156,79 @@
     </div>
   </section>
 
+  {% endif %}
+
+  <section class="card">
+    <h2>3.5 专名译法（左侧填源词，右侧填固定译名；逐行原样查找，同一词从左到右只计互不重叠的出现）</h2>
+    <div class="card-body">
+      <form method="post" action="{{ url_for('save_term') }}">
+        <div class="term-pair">
+          <div>
+            <strong>源词（左侧原文）</strong>
+            <textarea name="source" rows="1" style="min-height:38px" placeholder="例如：老茶馆"></textarea>
+          </div>
+          <div>
+            <strong>固定译名（右侧译文）</strong>
+            <textarea name="target" rows="1" style="min-height:38px" placeholder="例如：The old teahouse"></textarea>
+          </div>
+        </div>
+        <button class="primary" type="submit">保存 / 更新词对</button>
+        <span class="hint">已存在的源词会更新译名；改词对不改动片段与确认状态。</span>
+      </form>
+
+      {% if terms %}
+      <div class="term-list">
+        <table>
+          <thead><tr><th>源词</th><th></th><th>固定译名</th><th style="width:90px">操作</th></tr></thead>
+          <tbody>
+            {% for term in terms %}
+            <tr>
+              <td>{{ term.source }}</td>
+              <td class="term-arrow">→</td>
+              <td>{{ term.target }}</td>
+              <td>
+                <form class="inline" method="post" action="{{ url_for('delete_term') }}">
+                  <input type="hidden" name="source" value="{{ term.source }}">
+                  <button type="submit" class="danger">清除</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+        <p class="muted" style="margin-top:10px">尚未填写任何词对；没有源词时片段默认通过核查。</p>
+      {% endif %}
+
+      <p class="hint">
+        核查规则：每处源词只能配到与它所在源行<strong>直接对应</strong>的译文行里的译名；
+        每处译名在同一段内最多用一次。能同时给每处源词都配上译名才算通过。
+        下方片段若未通过，会列出一组源行及可用译文行，并给出所需 / 可用译名数（可用必定少于所需）。
+      </p>
+      <p class="vue-demo">
+        网页验证「多处源词共用译文行」：样例中左侧第 3 行只直接对应右侧第 2 行，
+        左侧第 4 行对应右侧第 2–4 行，两行的「街」共用右侧第 2 行这个译文行，
+        靠右侧第 2–3 行两处 street 恰好配平并通过；左侧第 11 行两处「街」只直接
+        对应右侧第 13 行的一处 street，显示「所需 2 / 可用 1」；左侧第 8–9 行因
+        交叉对应只能落到右侧第 8–9 行，显示「可用 0」。
+      </p>
+    </div>
+  </section>
+
+  {% if has_data %}
   <section class="card">
     <h2>
-      4. 逐段确认
+      4. 逐段确认与专名核查
       <span class="tag {{ 'done' if confirmed_count == total_count and total_count > 0 else 'todo' }}">
         已确认 {{ confirmed_count }} / {{ total_count }} 段
       </span>
+      <span class="tag {{ 'ok' if usable_count == total_count and total_count > 0 else 'fail' }}">
+        可入库 {{ usable_count }} 段
+      </span>
+      {% if blocked_count %}
+        <span class="tag fail">{{ blocked_count }} 段已确认但核查未通过，暂不导出</span>
+      {% endif %}
     </h2>
     <div class="card-body">
       {% if segments %}
@@ -163,6 +241,11 @@
               {% for a, b in seg.pairs %}({{ a }}↔{{ b }}){% if not loop.last %} {% endif %}{% endfor %}
             </span>
             <span class="spacer" style="flex:1"></span>
+            {% if seg.check.passed %}
+              <span class="tag ok">专名核查通过</span>
+            {% else %}
+              <span class="tag fail">专名核查未通过</span>
+            {% endif %}
             {% if seg.confirmed %}
               <span class="tag done">已确认{% if seg.confirmed_at %} · {{ seg.confirmed_at }}{% endif %}</span>
             {% else %}
@@ -177,11 +260,27 @@
             <p class="seg-text">{{ seg.l1_text }}</p>
             <p class="seg-text">{{ seg.l2_text }}</p>
           </div>
+          {% if not seg.check.passed %}
+          {% set issue = seg.check.issue %}
+          <div class="issue" style="margin:0 14px 12px">
+            <h4>专名译法核查未通过</h4>
+            <div>源行：{% for item in issue.source_texts %}<code>左{{ item.line_no }}</code> {{ item.text }}{% if not loop.last %}　{% endif %}{% endfor %}</div>
+            <div style="margin-top:4px">可用译文行：{% if issue.target_texts %}{% for item in issue.target_texts %}<code>右{{ item.line_no }}</code> {{ item.text }}{% if not loop.last %}　{% endif %}{% endfor %}{% else %}无{% endif %}</div>
+            <div class="counts" style="margin-top:6px">
+              所需译名数 {{ issue.required }}，实际可用译名数 {{ issue.available }}（可用少于所需）
+            </div>
+            <ul>
+              <li>所需：{% for item in issue.required_words %}「{{ item.word }}」×{{ item.count }}{% if not loop.last %}、{% endif %}{% endfor %}</li>
+              <li>可用：{% if issue.available_words %}{% for item in issue.available_words %}「{{ item.word }}」×{{ item.count }}{% if not loop.last %}、{% endif %}{% endfor %}{% else %}无{% endif %}</li>
+            </ul>
+          </div>
+          {% endif %}
         </div>
         {% endfor %}
         <p class="hint">
           确认按钮携带该段的内容指纹。若该段两侧行号范围或段内对应发生过变化（即使后来改回原样），
           旧页面的确认会被拒绝并提示刷新重审；其它一直未变的段仍可用旧页面正常确认。
+          改词对不会清空确认，但会让核查结果实时变化；导出只收「已确认且专名核查通过」的片段。
         </p>
       {% else %}
         <p class="muted">尚无对应关系或对应关系为空，请先在上方提交行号对应。</p>

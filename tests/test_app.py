@@ -11,6 +11,7 @@ from app import create_app  # noqa: E402
 from app.alignment import (  # noqa: E402
     build_segments, parse_pairs, pending_lines, segment_fingerprint, validate_pairs,
 )
+from app.termcheck import Term, check_segment, find_non_overlapping  # noqa: E402
 
 
 L1 = [f"左{i}" for i in range(1, 11)]
@@ -105,6 +106,74 @@ class SegmentAlgorithmTests(unittest.TestCase):
         self.assertEqual(p2, [2] + list(range(4, 11)))
 
 
+class TermCheckTests(unittest.TestCase):
+    def test_non_overlapping_left_to_right(self):
+        self.assertEqual(find_non_overlapping("aaaa", "aa"), [0, 2])
+        self.assertEqual(find_non_overlapping("abab", "ab"), [0, 2])
+        self.assertEqual(find_non_overlapping("abc", ""), [])
+
+    def test_shared_target_line_pairs_occurrences(self):
+        # 左1、左2 都只直接对应共享的右1；右1 有两处 term，两处源词各配一处 -> 通过
+        result = check_segment(
+            ["foo", "bar"], ["term term"], [(1, 1), (2, 1)], 1, 1,
+            [Term("foo", "term"), Term("bar", "term")],
+        )
+        self.assertTrue(result["passed"])
+
+    def test_reuse_beyond_available_fails_with_hall_set(self):
+        # 左1 两处 foo、左2 一处 foo，共 3 处；右1 只有 2 处 term -> 失败
+        result = check_segment(
+            ["foo foo", "foo"], ["term term"], [(1, 1), (2, 1)], 1, 1,
+            [Term("foo", "term")],
+        )
+        self.assertFalse(result["passed"])
+        issue = result["issue"]
+        self.assertEqual(issue["source_lines"], [1, 2])
+        self.assertEqual(issue["target_lines"], [1])
+        self.assertEqual(issue["required"], 3)
+        self.assertEqual(issue["available"], 2)
+        self.assertLess(issue["available"], issue["required"])
+
+    def test_only_directly_paired_target_line_counts(self):
+        # 左1 对应右2，右1 虽有 term 但并非左1 的直接对应行，不能借用
+        result = check_segment(
+            ["foo"], ["term", "nothing"], [(1, 2)], 1, 1, [Term("foo", "term")],
+        )
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["issue"]["source_lines"], [1])
+        self.assertEqual(result["issue"]["target_lines"], [])
+        self.assertEqual(result["issue"]["required"], 1)
+        self.assertEqual(result["issue"]["available"], 0)
+
+    def test_case_sensitive_and_multiword_terms(self):
+        self.assertTrue(check_segment(
+            ["Foo 城市夜谈"], ["foo 城市夜谈"], [(1, 1)], 1, 1,
+            [Term("Foo", "foo")],
+        )["passed"])
+        result = check_segment(
+            ["城市夜谈"], ["City Night Talk"], [(1, 1)], 1, 1,
+            [Term("城市夜谈", "City Night Talk")],
+        )
+        self.assertTrue(result["passed"])
+        self.assertFalse(check_segment(
+            ["城市夜谈"], ["city night talk"], [(1, 1)], 1, 1,
+            [Term("城市夜谈", "City Night Talk")],
+        )["passed"])
+
+    def test_segment_without_source_words_passes(self):
+        self.assertTrue(check_segment(["无"], ["none"], [(1, 1)], 1, 1, [])["passed"])
+
+    def test_crossing_segment_cannot_borrow_other_targets(self):
+        # 交叉对应 (8,9)(9,8) 同段：左8 的 foo 只能看右9，右8 的 term 不属于它
+        result = check_segment(
+            ["foo", "bar"], ["term", "none"], [(1, 2), (2, 1)], 8, 8,
+            [Term("foo", "term")],
+        )
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["issue"]["source_lines"], [8])
+        self.assertEqual(result["issue"]["target_lines"], [])
+
+
 class FlaskFlowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -138,6 +207,134 @@ class FlaskFlowTests(unittest.TestCase):
             return [dict(r) for r in rows]
         finally:
             conn.close()
+
+    def _terms(self, source, target):
+        return self.client.post(
+            "/terms", data={"source": source, "target": target},
+            follow_redirects=True,
+        )
+
+    def _delete_term(self, source):
+        return self.client.post(
+            "/terms/delete", data={"source": source}, follow_redirects=True
+        )
+
+    def _confirm_all(self):
+        for seg in self._segments():
+            self.client.post(
+                f"/segments/{seg['id']}/confirm",
+                data={"fingerprint": seg["fingerprint"]},
+            )
+
+    def test_term_pair_save_update_and_delete_without_reset(self):
+        self._import()
+        self._pairs("1,1\n2,2\n")
+        self._confirm_all()
+        self.assertTrue(all(s["confirmed"] for s in self._segments()))
+
+        resp = self._terms("左1", "右1")
+        self.assertIn("已添加", resp.text)
+        resp = self._terms("左1", "右1-新")
+        self.assertIn("已更新", resp.text)
+        # 改词对不重做人工确认
+        self.assertTrue(all(s["confirmed"] for s in self._segments()))
+
+        # 清除词对后确认状态仍在，导出照常
+        resp = self._delete_term("左1")
+        self.assertIn("已清除", resp.text)
+        self.assertTrue(all(s["confirmed"] for s in self._segments()))
+        text = self.client.get("/export.csv").data.decode("utf-8-sig")
+        self.assertEqual(text.count("\n"), 3)  # 表头 + 2 条
+
+    def test_empty_term_rejected(self):
+        resp = self._terms("", "x")
+        self.assertIn("不能为空", resp.text)
+        resp = self._terms("x", "")
+        self.assertIn("不能为空", resp.text)
+
+    def test_terms_are_atomic_and_deduped_by_source(self):
+        self._terms("街", "street")
+        self._terms("招牌", "signboard")
+        self._terms("街", "STREET")
+        from app import storage
+        conn = storage.get_db(self.db_path)
+        try:
+            terms = storage.list_terms(conn)
+        finally:
+            conn.close()
+        self.assertEqual(
+            sorted((t.source, t.target) for t in terms),
+            [("招牌", "signboard"), ("街", "STREET")],
+        )
+
+    def test_read_snapshot_isolated_from_concurrent_write(self):
+        self._import(l1="foo", l2="term")
+        self._pairs("1,1")
+        self._terms("foo", "term")
+        from app import storage
+        reader = storage.get_db(self.db_path)
+        writer = storage.get_db(self.db_path)
+        try:
+            with storage.read_snapshot(reader):
+                first = storage.list_terms(reader)
+                self.assertEqual(len(first), 1)
+                # 事务外写入新词对
+                storage.upsert_term(writer, Term("bar", "term"))
+                storage.delete_term(writer, "foo")
+                # 同一只读事务里仍看到开始时点的词对
+                second = storage.list_terms(reader)
+                self.assertEqual(first, second)
+                self.assertEqual(len(second), 1)
+            # 事务结束后再读即可看到新状态
+            after = storage.list_terms(reader)
+            self.assertEqual([t.source for t in after], ["bar"])
+        finally:
+            reader.close()
+            writer.close()
+
+    def test_export_only_confirmed_and_passed(self):
+        # 左1 出现两次 foo；右1 只有一处 term -> 第 1 段核查失败；第 2 段无源词通过
+        self._import(l1="foo foo\nplain", l2="term\nother")
+        self._pairs("1,1\n2,2\n")
+        self._terms("foo", "term")
+        self._confirm_all()
+
+        segs = self._segments()
+        self.assertEqual(len(segs), 2)
+        resp = self.client.get("/", follow_redirects=True)
+        self.assertIn("专名核查未通过", resp.text)
+        self.assertIn("所需译名数 2", resp.text)
+        self.assertIn("实际可用译名数 1", resp.text)
+
+        csv_resp = self.client.get("/export.csv")
+        self.assertEqual(csv_resp.headers["X-Exported-Count"], "1")
+        self.assertEqual(csv_resp.headers["X-Skipped-Failed-Check"], "1")
+        text = csv_resp.data.decode("utf-8-sig")
+        self.assertIn("plain", text)
+        self.assertNotIn("foo", text)
+
+    def test_sample_shows_shared_target_line_cases(self):
+        self.client.post("/sample", follow_redirects=True)
+        page = self.client.get("/").data.decode("utf-8")
+        self.assertIn("专名核查通过", page)
+        self.assertIn("专名核查未通过", page)
+        # 左侧第 11 行两处「街」只对应右侧第 13 行一处 street
+        self.assertIn("所需译名数 2", page)
+        self.assertIn("实际可用译名数 1", page)
+
+    def test_export_after_term_edit_reflects_new_check(self):
+        self._import(l1="foo foo", l2="term")
+        self._pairs("1,1")
+        self._terms("foo", "term")
+        self._confirm_all()
+        self.assertEqual(self.client.get("/export.csv").headers["X-Exported-Count"], "0")
+
+        # 清除词对：没有源词 -> 通过，导出恢复；确认状态全程未变
+        self._delete_term("foo")
+        resp = self.client.get("/export.csv")
+        self.assertEqual(resp.headers["X-Exported-Count"], "1")
+        # 确认状态全程未变
+        self.assertTrue(all(s["confirmed"] for s in self._segments()))
 
     def test_empty_home_and_sample_load(self):
         resp = self.client.get("/")
